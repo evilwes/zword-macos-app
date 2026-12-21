@@ -1,4 +1,4 @@
-Build Zword macOS app
+name: Build Zword macOS app
 
 on:
   workflow_dispatch:
