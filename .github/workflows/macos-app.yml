@@ -1,11 +1,4 @@
-git clone https://github.com/evilwes/zword-macos-app.git
-cd zword-macos-app
-mkdir -p .github/workflows
-cp ~/Downloads/macos-app.yml .github/workflows/
-git add .github/workflows/macos-app.yml
-git commit -m "Add macOS app workflow"
-git push
-name: Build Zword macOS app
+Build Zword macOS app
 
 on:
   workflow_dispatch:
