@@ -1,0 +1,206 @@
+name: Build Zword macOS app
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/macos-app.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-app-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ZWORD_COMMIT: 1d2f55fbc66bf86f6896452122d0f94e26955190
+  ZWORD_VERSION: 0.2.3
+  RELEASE_TAG: v0.2.3-macos
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: macos-14
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    steps:
+      - name: Check out zword source at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: sai2fast/zword
+          ref: 1d2f55fbc66bf86f6896452122d0f94e26955190
+          path: zword-src
+          persist-credentials: false
+
+      - name: Install Rust 1.98.1 and target
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add "${{ matrix.target }}"
+          rustc --version
+          cargo --version
+
+      - name: Build engine (zword + zword-mcp)
+        working-directory: zword-src
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --locked --release --bin zword-mcp --bin zword --target "${{ matrix.target }}" --target-dir gui/target
+
+      - name: Build desktop GUI (zword-gui)
+        working-directory: zword-src
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --locked --release --manifest-path gui/Cargo.toml --target "${{ matrix.target }}" --target-dir gui/target
+
+      - name: Package Zword.app
+        run: |
+          set -euo pipefail
+          BIN_DIR="zword-src/gui/target/${{ matrix.target }}/release"
+          APP="dist/Zword.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "$BIN_DIR/zword-gui" "$APP/Contents/MacOS/zword-gui"
+          cp "$BIN_DIR/zword-mcp" "$APP/Contents/MacOS/zword-mcp"
+          cp "$BIN_DIR/zword" "$APP/Contents/MacOS/zword"
+          chmod +x "$APP/Contents/MacOS/zword-gui" "$APP/Contents/MacOS/zword-mcp" "$APP/Contents/MacOS/zword"
+          cp zword-src/LICENSE "$APP/Contents/Resources/LICENSE"
+          cp zword-src/gui/NOTICES.md "$APP/Contents/Resources/NOTICES.md"
+          if [ -d zword-src/licenses ]; then
+            cp -R zword-src/licenses "$APP/Contents/Resources/licenses"
+          fi
+
+          # Build AppIcon.icns from the project logo.
+          ICONSET="dist/AppIcon.iconset"
+          mkdir -p "$ICONSET"
+          SRC="zword-src/gui/assets/zword-logo.png"
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" "$SRC" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+            double=$((size * 2))
+            sips -z "$double" "$double" "$SRC" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Zword</string>
+            <key>CFBundleDisplayName</key>
+            <string>Zword</string>
+            <key>CFBundleExecutable</key>
+            <string>zword-gui</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.evilwes.zword</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.2.3</string>
+            <key>CFBundleVersion</key>
+            <string>0.2.3</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$APP/Contents/Info.plist"
+
+      - name: Ad-hoc sign and verify
+        run: |
+          set -euo pipefail
+          codesign --force --deep --sign - dist/Zword.app
+          codesign --verify --deep --strict --verbose=2 dist/Zword.app
+          file dist/Zword.app/Contents/MacOS/zword-gui
+          file dist/Zword.app/Contents/MacOS/zword-mcp
+          file dist/Zword.app/Contents/MacOS/zword
+
+      - name: Smoke test (Apple Silicon build runs on this runner)
+        if: matrix.arch == 'arm64'
+        run: |
+          ./dist/Zword.app/Contents/MacOS/zword --version
+          ./dist/Zword.app/Contents/MacOS/zword-mcp --version
+
+      - name: Zip app and checksum
+        run: |
+          set -euo pipefail
+          ZIP="Zword-${ZWORD_VERSION}-macos-${{ matrix.arch }}.zip"
+          ditto -c -k --keepParent dist/Zword.app "$ZIP"
+          shasum -a 256 "$ZIP" > "$ZIP.sha256"
+          cat "$ZIP.sha256"
+          ls -lh "$ZIP"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zword-${{ env.ZWORD_VERSION }}-macos-${{ matrix.arch }}
+          path: |
+            Zword-${{ env.ZWORD_VERSION }}-macos-${{ matrix.arch }}.zip
+            Zword-${{ env.ZWORD_VERSION }}-macos-${{ matrix.arch }}.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          cat > release-notes.md <<'NOTES'
+          # Zword 0.2.3 for macOS (clickable app)
+
+          Unofficial macOS packaging of [sai2fast/zword](https://github.com/sai2fast/zword)
+          at commit `1d2f55fbc66bf86f6896452122d0f94e26955190` (version 0.2.3, Apache-2.0).
+          Built by GitHub Actions from the unmodified upstream source.
+
+          ## Which download?
+          - **Apple Silicon** (M1/M2/M3/M4 MacBook): `Zword-0.2.3-macos-arm64.zip`
+          - **Intel** MacBook: `Zword-0.2.3-macos-x86_64.zip`
+
+          Not sure? Apple menu → About This Mac. "Chip: Apple M…" means Apple Silicon;
+          "Processor: Intel…" means Intel.
+
+          ## Install
+          1. Download and unzip the zip for your Mac.
+          2. Drag **Zword.app** to your **Applications** folder.
+          3. First launch only: right-click (or Control-click) Zword.app → **Open** → **Open**.
+             The app is ad-hoc signed, not notarized by Apple, so macOS Gatekeeper warns
+             the first time. After that first approval it opens with a normal double-click.
+
+          The app contains the desktop GUI (`zword-gui`) plus the `zword-mcp` engine and
+          the `zword` command-line tool next to it. Verify your download with the
+          matching `.sha256` file if you like.
+          NOTES
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+            gh release edit "$RELEASE_TAG" --title "Zword 0.2.3 macOS app" --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "Zword 0.2.3 macOS app" \
+              --notes-file release-notes.md
+          fi
+          gh release view "$RELEASE_TAG"
